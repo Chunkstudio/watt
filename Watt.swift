@@ -65,6 +65,7 @@ final class Watt: NSObject, NSApplicationDelegate {
         model.battery = watts
         model.nominal = plugged ? ((p["AdapterDetails"] as? [String: Any])?["Watts"] as? NSNumber)?.doubleValue : nil
         model.plugged = plugged
+        model.energy.sample(connected: p["ExternalConnected"] as? Bool)
         model.percent = percent
         model.power = power
         model.charging = charging
@@ -96,6 +97,7 @@ final class Watt: NSObject, NSApplicationDelegate {
     @objc func quitApp() { NSApp.terminate(nil) }
 }
 final class WattModel: ObservableObject {
+    let energy = EnergyHistory()
     @Published var input: Double?
     @Published var load: Double?
     @Published var battery: Double?
@@ -127,6 +129,7 @@ struct WattPanel: View {
         .padding(12).background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
     }
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             HStack { Text("Watt").font(.headline); Spacer(); Text(model.status).font(.caption).foregroundStyle(.secondary) }
             VStack(alignment: .leading, spacing: 8) {
@@ -173,6 +176,8 @@ struct WattPanel: View {
                 }
             }
             Divider()
+            EnergyView(history: model.energy)
+            Divider()
             DisclosureGroup("Dettagli batteria", isExpanded: $expanded) {
                 VStack(spacing: 7) {
                     ForEach(model.details, id: \.self) { detail in
@@ -186,7 +191,8 @@ struct WattPanel: View {
                 Spacer()
                 Button(action: quit) { Image(systemName: "power") }.buttonStyle(.borderless).help("Esci da Watt")
             }
-        }.padding(18).frame(width: 350).fixedSize(horizontal: false, vertical: true)
+        }.padding(18).frame(width: 350)
+        }.frame(width: 350, height: min(660, (NSScreen.main?.visibleFrame.height ?? 800) - 70))
     }
 }
 struct RemoteBattery: Identifiable {
@@ -258,6 +264,157 @@ enum DeviceScanner {
         var unique = Set<String>()
         return result.filter { unique.insert($0.id).inserted }
     }
+}
+
+struct CPUReading {
+    let start: UInt64
+    let energy: UInt64
+    let path: String
+}
+
+enum CPUProbe {
+    static func read(previous: [Int32:CPUReading]) -> [Int32:CPUReading] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [:] }
+        var ids = [Int32](repeating: 0, count: Int(count) + 128)
+        let n = ids.withUnsafeMutableBytes { buf in
+            proc_listallpids(buf.baseAddress, Int32(buf.count))
+        }
+        var output = [Int32:CPUReading]()
+        for pid in ids.prefix(max(0, Int(n))) where pid > 0 {
+            var start: UInt64 = 0, energy: UInt64 = 0
+            guard watt_read(pid, &start, &energy) != 0 else { continue }
+            let path: String
+            if let old = previous[pid], old.start == start {
+                path = old.path
+            } else {
+                var bytes = [CChar](repeating: 0, count: 4096)
+                guard proc_pidpath(pid, &bytes, 4096) > 0 else { continue }
+                let exe = String(cString: bytes)
+                guard let end = exe.range(of: ".app/") else { continue }
+                path = String(exe[..<end.lowerBound]) + ".app"
+            }
+            output[pid] = CPUReading(start: start, energy: energy, path: path)
+        }
+        return output
+    }
+    static func delta(_ old: [Int32:CPUReading], _ new: [Int32:CPUReading]) -> [String:Double] {
+        var result = [String:Double]()
+        for (pid, r) in new {
+            guard let before = old[pid], before.start == r.start, before.path == r.path,
+                  r.energy > before.energy else { continue }
+            result[r.path, default: 0] += Double(r.energy - before.energy) / 3.6e12
+        }
+        return result
+    }
+}
+
+final class EnergyHistory: ObservableObject {
+    private var previous = [Int32:CPUReading]()
+    private var last = Date.distantPast
+    private var busy = false
+    private var cable: Bool?
+    private var seconds = 0.0
+    private var hour = [(Date, Double, [String:Double])]()
+    private var session = [String:Double]()
+    @Published var scopes = Array(repeating: [String:Double](), count: 3)
+    @Published var sessionName = "Sessione"
+    @Published var note = "Raccolta dei primi campioni…"
+
+    func sample(connected: Bool?) {
+        guard !busy, Date().timeIntervalSince(last) >= 5 else { return }
+        busy = true
+        let old = previous
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let current = CPUProbe.read(previous: old)
+            let values = CPUProbe.delta(old, current)
+            DispatchQueue.main.async { [weak self] in
+                self?.record(current, values, connected)
+            }
+        }
+    }
+
+    private func record(_ current: [Int32:CPUReading], _ values: [String:Double], _ connected: Bool?) {
+        let now = Date()
+        let dt = now.timeIntervalSince(last)
+        busy = false
+        let reset = cable == true && connected == false
+        if let connected = connected { cable = connected }
+        previous = current
+        last = now
+        if reset {
+            session.removeAll()
+            sessionName = "Da scollegamento"
+        }
+        hour.removeAll { now.timeIntervalSince($0.0) >= 3600 }
+        let valid = dt > 0 && dt < 20 && !current.isEmpty
+        if valid {
+            hour.append((now, dt, values))
+            if !reset { session.merge(values, uniquingKeysWith: +) }
+        }
+        var total = [String:Double]()
+        seconds = 0
+        for (_, duration, sample) in hour {
+            seconds += duration
+            total.merge(sample, uniquingKeysWith: +)
+        }
+        let duration = seconds
+        scopes = [valid ? values.mapValues { $0 * 3600 / dt } : [:],
+                  duration > 0 ? total.mapValues { $0 * 3600 / duration } : [:], session]
+        note = current.isEmpty ? "Contatori CPU non accessibili." :
+            valid ? "Nessun consumo CPU rilevato nell’intervallo." : "Raccolta dei primi campioni…"
+    }
+}
+
+struct EnergyView: View {
+    @ObservedObject var history: EnergyHistory
+    @State private var open = false
+    @State private var scope = 0
+    var body: some View {
+        DisclosureGroup("Consumo CPU delle app", isExpanded: $open) {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Periodo", selection: $scope) {
+                    Text("Ora").tag(0)
+                    Text("60 min").tag(1)
+                    Text(history.sessionName).tag(2)
+                }.labelsHidden().pickerStyle(.segmented)
+                let rows = history.scopes[scope].sorted { $0.value > $1.value }
+                if rows.isEmpty { Text(history.note).font(.caption) }
+                ForEach(rows.prefix(8), id: \.key) { row in
+                    HStack {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: row.key))
+                            .resizable().frame(width: 25, height: 25)
+                        VStack(spacing: 3) {
+                            HStack {
+                                Text(URL(fileURLWithPath: row.key).deletingPathExtension().lastPathComponent).lineLimit(1)
+                                Spacer()
+                                Text(format(row.value)).monospacedDigit()
+                            }
+                            ProgressView(value: row.value / (rows.first?.value ?? 1)).tint(.blue)
+                        }
+                    }
+                }
+                Text(scope == 2 ? "Energia CPU stimata dall’avvio o dall’ultimo scollegamento rilevato." :
+                     "Potenza CPU media stimata sui campioni disponibili. GPU e schermo esclusi.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(.top, 8)
+        }.font(.subheadline)
+    }
+    func format(_ x: Double) -> String {
+        let unit = scope == 2 ? "Wh" : "W"
+        if x < 0.0001 { return "<0,1 m" + unit }
+        return x < 1 ? String(format: "%.1f m", x * 1000) + unit : String(format: "%.2f ", x) + unit
+    }
+}
+
+if CommandLine.arguments.contains("--test-energy") {
+    let a = CPUReading(start: 1, energy: 0, path: "A")
+    let b = CPUReading(start: 1, energy: 3000000000, path: "A")
+    let c = CPUReading(start: 2, energy: 9000000000, path: "B")
+    let d = CPUProbe.delta([1:a,2:a,3:a,4:b], [1:b,2:b,3:c,4:a,5:b])
+    precondition(d.count == 1 && abs((d["A"] ?? 0) * 3600 - 6) < 0.00001)
+    print("Energy tests passed")
+    exit(0)
 }
 let app = NSApplication.shared
 let delegate = Watt()
