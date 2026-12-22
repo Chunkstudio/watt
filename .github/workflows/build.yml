@@ -25,26 +25,22 @@ jobs:
           <key>CFBundleName</key><string>Watt</string>
           <key>CFBundlePackageType</key><string>APPL</string>
           <key>CFBundleIconFile</key><string>Watt.icns</string>
-          <key>CFBundleVersion</key><string>6</string>
+          <key>CFBundleVersion</key><string>7</string>
           <key>NSLocalNetworkUsageDescription</key><string>Watt rileva i dispositivi Apple associati sulla rete locale.</string>
           <key>NSBonjourServices</key><array><string>_apple-mobdev2._tcp</string></array>
-          <key>CFBundleShortVersionString</key><string>0.5.0</string>
+          <key>CFBundleShortVersionString</key><string>0.6.0</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>LSUIElement</key><true/>
           </dict></plist>
           PLIST
-          xcrun swiftc -import-objc-header Energy.h -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
-      - name: Test CPU energy accounting
+          xcrun swiftc -import-objc-header Energy.h -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift Power.swift Panel.swift -o "$APP/Contents/MacOS/Watt"
+      - name: Test CPU, power states, devices and SwiftUI layout
         run: |
           set -euo pipefail
           BIN=staging/Watt.app/Contents/MacOS/Watt
           lipo "$BIN" -verify_arch arm64
-          if [[ "$(uname -m)" == x86_64 ]]; then
-            # Run the same deterministic tests from the same sources on the host.
-            xcrun swiftc -import-objc-header Energy.h -target x86_64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$RUNNER_TEMP/Watt-test"
-            BIN="$RUNNER_TEMP/Watt-test"
-          fi
-          "$BIN" --test-energy
+          xcrun swiftc -D WATT_TESTS -import-objc-header Energy.h -target "$(uname -m)-apple-macos13.0" -swift-version 5 -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift Power.swift Panel.swift Tests.swift -o "$RUNNER_TEMP/Watt-test"
+          "$RUNNER_TEMP/Watt-test" --test-energy
       - name: Prepare app icon
         run: |
           set -euo pipefail
@@ -125,6 +121,8 @@ jobs:
         run: |
           set -euo pipefail
           APP=staging/Watt.app
+          plutil -lint "$APP/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "0.6.0"
           codesign --force --sign - "$APP"
           codesign --verify --strict "$APP"
           ln -s /Applications staging/Applications
@@ -139,4 +137,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.5.0 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Consumo CPU stimato per app. Storico locale in memoria."
+          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.6.0 (build ${GITHUB_RUN_NUMBER})" --notes "macOS 13 o successivo, Apple Silicon. Nuovo pannello con flusso di potenza, consumi CPU stimati per app e livelli dei dispositivi disponibili. Firma ad hoc, senza notarizzazione Apple."

@@ -13,8 +13,11 @@ final class Watt: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 320, height: 480)
-        popover.contentViewController = NSHostingController(rootView: WattPanel(model: model, login: { [weak self] in self?.toggleLogin() }, quit: { [weak self] in self?.quitApp() }))
+        popover.contentSize = NSSize(width: 360, height: 615)
+        popover.contentViewController = NSHostingController(rootView: WattPanel(model: model, login: { [weak self] in self?.toggleLogin() }, quit: { [weak self] in self?.quitApp() }, resize: { [weak self] height in
+            guard let self, abs(self.popover.contentSize.height - height) >= 1 else { return }
+            self.popover.contentSize = NSSize(width: 360, height: height)
+        }))
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
         refresh()
@@ -40,16 +43,12 @@ final class Watt: NSObject, NSApplicationDelegate {
             if raw <= UInt64(UInt32.max) && raw > UInt64(Int32.max) { return Double(Int32(bitPattern: UInt32(raw))) }
             return Double(Int64(bitPattern: raw))
         }
-        let plugged = (p["ExternalConnected"] as? NSNumber)?.boolValue ?? false
-        let charging = (p["IsCharging"] as? NSNumber)?.boolValue ?? false
+        let connected = (p["ExternalConnected"] as? NSNumber)?.boolValue
+        let plugged = connected == true
+        let charging = (p["IsCharging"] as? NSNumber)?.boolValue
         let percent: Double? = { guard let a = n("CurrentCapacity"), let b = n("MaxCapacity"), b > 0 else { return nil }; return min(100, max(0, a/b*100)) }()
         let watts: Double? = { guard let a = current("InstantAmperage") ?? current("Amperage"), let v = n("Voltage"), v > 0, v < 30000, abs(a) < 30000 else { return nil }; return a*v/1_000_000 }()
         let pct = percent.map { String(format: "%.0f%%", $0) } ?? "—%"
-        let power = watts.map { String(format: "%+.1f W", $0) } ?? "— W"
-        let symbol = charging ? "battery.100.bolt" : (percent ?? 0) >= 75 ? "battery.100" : (percent ?? 0) >= 40 ? "battery.50" : (percent ?? 0) >= 15 ? "battery.25" : "battery.0"
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Batteria")
-        item.button?.imagePosition = .imageLeft
-        item.button?.title = " \(pct)"
         var details: [String] = []
         func line(_ title: String) { details.append(title) }
         if let v = n("Voltage") { line(String(format: "Tensione: %.2f V", v/1000)) }
@@ -59,17 +58,28 @@ final class Watt: NSObject, NSApplicationDelegate {
         if let a = n("AppleRawMaxCapacity"), let b = n("DesignCapacity"), b > 0 { line(String(format: "Capacità stimata: %.0f%%", a/b*100)) }
         if plugged, let adapter = p["AdapterDetails"] as? [String: Any], let w = adapter["Watts"] as? NSNumber { line("Alimentatore nominale: \(w) W") }
         let telemetry = p["PowerTelemetryData"] as? [String: Any] ?? [:]
-        func powerValue(_ key: String) -> Double? { (telemetry[key] as? NSNumber).map { $0.doubleValue / 1000 } }
-        model.input = plugged ? powerValue("SystemPowerIn") : nil
-        model.load = powerValue("SystemLoad")
-        model.battery = watts
-        model.nominal = plugged ? ((p["AdapterDetails"] as? [String: Any])?["Watts"] as? NSNumber)?.doubleValue : nil
-        model.plugged = plugged
-        model.energy.sample(connected: p["ExternalConnected"] as? Bool)
-        model.percent = percent
-        model.power = power
-        model.charging = charging
-        model.status = p.isEmpty ? "Sensori non disponibili" : charging ? "In ricarica" : plugged ? "Alimentatore collegato" : "A batteria"
+        func powerValue(_ key: String) -> Double? {
+            guard let number = telemetry[key] as? NSNumber else { return nil }
+            let value = number.doubleValue / 1000
+            return value.isFinite && (0...1000).contains(value) ? value : nil
+        }
+        let nominal = ((p["AdapterDetails"] as? [String: Any])?["Watts"] as? NSNumber)?.doubleValue
+        var reading = PowerSnapshot(connected: connected,
+                                    input: plugged ? powerValue("SystemPowerIn") : nil,
+                                    load: powerValue("SystemLoad"), battery: watts,
+                                    nominal: plugged && (nominal ?? 0) > 0 ? nominal : nil,
+                                    percent: percent)
+        reading.classify(charging: charging, full: (p["FullyCharged"] as? NSNumber)?.boolValue,
+                         previous: model.reading)
+        model.reading = reading
+        let symbol = reading.state == .charging ? "battery.100.bolt" :
+            (percent ?? 0) >= 88 ? "battery.100" : (percent ?? 0) >= 63 ? "battery.75" :
+            (percent ?? 0) >= 38 ? "battery.50" : (percent ?? 0) >= 13 ? "battery.25" : "battery.0"
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Batteria")
+        item.button?.imagePosition = .imageLeft
+        item.button?.title = " \(pct)"
+        item.button?.toolTip = "Watt · \(reading.state.rawValue)"
+        model.energy.sample(connected: connected)
         model.details = details
         model.loginEnabled = SMAppService.mainApp.status == .enabled
     }
@@ -87,7 +97,10 @@ final class Watt: NSObject, NSApplicationDelegate {
     }
     @objc func togglePopover() {
         if popover.isShown { popover.performClose(nil) }
-        else if let button = item.button { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+        else if let button = item.button {
+            model.maxHeight = max(240, (button.window?.screen?.visibleFrame.height ?? NSScreen.main?.visibleFrame.height ?? 800) - 65)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
     }
     @objc func toggleLogin() {
         do { if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() } }
@@ -98,108 +111,23 @@ final class Watt: NSObject, NSApplicationDelegate {
 }
 final class WattModel: ObservableObject {
     let energy = EnergyHistory()
-    @Published var input: Double?
-    @Published var load: Double?
-    @Published var battery: Double?
-    @Published var nominal: Double?
-    @Published var plugged = false
-    @Published var percent: Double?
-    @Published var power = "— W"
-    @Published var charging = false
-    @Published var status = ""
+    @Published var reading = PowerSnapshot()
+    @Published var maxHeight: CGFloat = 700
     @Published var details: [String] = []
     @Published var loginEnabled = false
     @Published var devices: [RemoteBattery] = []
     @Published var deviceScanDone = false
 }
 
-struct WattPanel: View {
-    @ObservedObject var model: WattModel
-    let login: () -> Void
-    let quit: () -> Void
-    @State private var expanded = false
-    func watts(_ value: Double?) -> String {
-        value.map { String(format: "%.1f W", $0) } ?? "— W"
-    }
-    func tile(_ title: String, _ symbol: String, _ value: Double?, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(.caption)
-            Text(watts(value)).font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
-        }.foregroundStyle(color).frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12).background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
-    }
-    var body: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack { Text("Watt").font(.headline); Spacer(); Text(model.status).font(.caption).foregroundStyle(.secondary) }
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Potenza in ingresso", systemImage: "bolt.fill").font(.caption).foregroundStyle(.secondary)
-                Text(model.plugged ? watts(model.input) : "A batteria").font(.system(size: 43, weight: .semibold, design: .rounded)).monospacedDigit()
-                if let nominal = model.nominal, nominal > 0 {
-                    HStack { Text("Alimentatore"); Spacer(); Text(watts(nominal)) }.font(.caption)
-                    if let input = model.input {
-                        ProgressView(value: min(1, max(0, input / nominal))).tint(.blue)
-                        Text(String(format: "%.0f%% della potenza nominale", input / nominal * 100)).font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 15))
-            HStack(spacing: 10) {
-                tile("Consumo Mac", "laptopcomputer", model.load, .blue)
-                tile((model.battery ?? 0) < -0.5 ? "Scarica batteria" : "Ricarica batteria", "battery.100", model.battery, (model.battery ?? 0) < -0.5 ? .orange : .green)
-            }
-            if model.plugged, let battery = model.battery, battery < -1 {
-                Label("La batteria si scarica anche con alimentatore collegato.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
-            }
-            HStack {
-                Image(systemName: model.charging ? "battery.100.bolt" : "battery.100").foregroundStyle(.green)
-                Text("MacBook").font(.subheadline)
-                Spacer()
-                Text(model.percent.map { String(format: "%.0f%%", $0) } ?? "—%").font(.headline).monospacedDigit()
-            }
-            if let percent = model.percent { ProgressView(value: percent / 100).tint(.green) }
-            Divider()
-            VStack(alignment: .leading, spacing: 8) {
-                Text("I tuoi dispositivi").font(.headline)
-                if model.devices.isEmpty {
-                    Text(model.deviceScanDone ? "Nessun dispositivo raggiungibile. Associa iPhone/iPad nel Finder e collega gli AirPods." : "Ricerca dispositivi…").font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(model.devices) { device in
-                    HStack {
-                        Image(systemName: device.symbol)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(device.name).font(.subheadline)
-                            Text(device.detail).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                    }
-                }
-            }
-            Divider()
-            EnergyView(history: model.energy)
-            Divider()
-            DisclosureGroup("Dettagli batteria", isExpanded: $expanded) {
-                VStack(spacing: 7) {
-                    ForEach(model.details, id: \.self) { detail in
-                        Text(detail).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }.padding(.top, 8)
-            }.font(.subheadline)
-            Divider()
-            HStack {
-                Toggle("Avvia al login", isOn: Binding(get: { model.loginEnabled }, set: { _ in login() })).toggleStyle(.switch).controlSize(.small).font(.caption)
-                Spacer()
-                Button(action: quit) { Image(systemName: "power") }.buttonStyle(.borderless).help("Esci da Watt")
-            }
-        }.padding(18).frame(width: 350)
-        }.frame(width: 350, height: min(660, (NSScreen.main?.visibleFrame.height ?? 800) - 70))
-    }
-}
 struct RemoteBattery: Identifiable {
     var id: String
     var name: String
     var symbol: String
-    var detail: String
+    var levels: [BatteryLevel]
+    var charging = false
+    var detail: String {
+        levels.map { $0.description }.joined(separator: " · ") + (charging ? " · In ricarica" : "")
+    }
 }
 enum DeviceScanner {
     static func run(_ executable: String, _ args: [String]) -> Data? {
@@ -234,23 +162,23 @@ enum DeviceScanner {
                 let name = string(info, args + ["-k", "DeviceName"]) ?? "Dispositivo Apple"
                 let type = string(info, args + ["-k", "ProductType"]) ?? ""
                 let charging = (dict["BatteryIsCharging"] as? NSNumber)?.boolValue ?? false
+                guard let reading = BatteryLevel("", level) else { continue }
                 seen.insert(id)
-                result.append(RemoteBattery(id: id, name: name, symbol: type.hasPrefix("iPad") ? "ipad" : "iphone", detail: "\(level.intValue)%" + (charging ? " · In ricarica" : "")))
+                result.append(RemoteBattery(id: id, name: name, symbol: type.hasPrefix("iPad") ? "ipad" : "iphone", levels: [reading], charging: charging))
             }
         }
         if let data = run("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"]),
            let root = try? JSONSerialization.jsonObject(with: data) {
             func walk(_ node: Any, _ name: String, _ connected: Bool) {
                 if let dict = node as? [String: Any] {
-                    var parts: [String] = []
+                    var parts: [BatteryLevel] = []
                     for (key, label) in [("device_batteryLevelLeft","S"),("device_batteryLevelRight","D"),("device_batteryLevelCase","Custodia"),("device_batteryLevelMain","")] {
-                        if let value = dict[key] {
-                            let str = String(describing: value)
-                            parts.append((label.isEmpty ? "" : label + " ") + str + (str.contains("%") ? "" : "%"))
+                        if let value = dict[key], let level = BatteryLevel(label, value) {
+                            parts.append(level)
                         }
                     }
                     if connected && !parts.isEmpty && !name.isEmpty {
-                        result.append(RemoteBattery(id: "bt-" + name, name: name, symbol: name.lowercased().contains("airpods") ? "airpods" : "headphones", detail: parts.joined(separator: " · ")))
+                        result.append(RemoteBattery(id: "bt-" + name, name: name, symbol: name.lowercased().contains("airpods") ? "airpods" : "headphones", levels: parts))
                     }
                     for (key, value) in dict {
                         if value is [String: Any] || value is [Any] {
@@ -314,7 +242,7 @@ final class EnergyHistory: ObservableObject {
     private var last = Date.distantPast
     private var busy = false
     private var cable: Bool?
-    private var seconds = 0.0
+    private(set) var seconds = 0.0
     private var hour = [(Date, Double, [String:Double])]()
     private var session = [String:Double]()
     @Published var scopes = Array(repeating: [String:Double](), count: 3)
@@ -340,6 +268,7 @@ final class EnergyHistory: ObservableObject {
         busy = false
         let reset = cable == true && connected == false
         if let connected = connected { cable = connected }
+        let hasBaseline = !previous.isEmpty
         previous = current
         last = now
         if reset {
@@ -347,7 +276,7 @@ final class EnergyHistory: ObservableObject {
             sessionName = "Da scollegamento"
         }
         hour.removeAll { now.timeIntervalSince($0.0) >= 3600 }
-        let valid = dt > 0 && dt < 20 && !current.isEmpty
+        let valid = hasBaseline && dt > 0 && dt < 20 && !current.isEmpty
         if valid {
             hour.append((now, dt, values))
             if !reset { session.merge(values, uniquingKeysWith: +) }
@@ -366,57 +295,18 @@ final class EnergyHistory: ObservableObject {
     }
 }
 
-struct EnergyView: View {
-    @ObservedObject var history: EnergyHistory
-    @State private var open = false
-    @State private var scope = 0
-    var body: some View {
-        DisclosureGroup("Consumo CPU delle app", isExpanded: $open) {
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("Periodo", selection: $scope) {
-                    Text("Ora").tag(0)
-                    Text("60 min").tag(1)
-                    Text(history.sessionName).tag(2)
-                }.labelsHidden().pickerStyle(.segmented)
-                let rows = history.scopes[scope].sorted { $0.value > $1.value }
-                if rows.isEmpty { Text(history.note).font(.caption) }
-                ForEach(rows.prefix(8), id: \.key) { row in
-                    HStack {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: row.key))
-                            .resizable().frame(width: 25, height: 25)
-                        VStack(spacing: 3) {
-                            HStack {
-                                Text(URL(fileURLWithPath: row.key).deletingPathExtension().lastPathComponent).lineLimit(1)
-                                Spacer()
-                                Text(format(row.value)).monospacedDigit()
-                            }
-                            ProgressView(value: row.value / (rows.first?.value ?? 1)).tint(.blue)
-                        }
-                    }
-                }
-                Text(scope == 2 ? "Energia CPU stimata dall’avvio o dall’ultimo scollegamento rilevato." :
-                     "Potenza CPU media stimata sui campioni disponibili. GPU e schermo esclusi.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }.padding(.top, 8)
-        }.font(.subheadline)
-    }
-    func format(_ x: Double) -> String {
-        let unit = scope == 2 ? "Wh" : "W"
-        if x < 0.0001 { return "<0,1 m" + unit }
-        return x < 1 ? String(format: "%.1f m", x * 1000) + unit : String(format: "%.2f ", x) + unit
+@main
+enum WattMain {
+    @MainActor static func main() {
+        #if WATT_TESTS
+        if CommandLine.arguments.contains("--test-energy") {
+            runTests()
+            return
+        }
+        #endif
+        let app = NSApplication.shared
+        let delegate = Watt()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
     }
 }
-
-if CommandLine.arguments.contains("--test-energy") {
-    let a = CPUReading(start: 1, energy: 0, path: "A")
-    let b = CPUReading(start: 1, energy: 3000000000, path: "A")
-    let c = CPUReading(start: 2, energy: 9000000000, path: "B")
-    let d = CPUProbe.delta([1:a,2:a,3:a,4:b], [1:b,2:b,3:c,4:a,5:b])
-    precondition(d.count == 1 && abs((d["A"] ?? 0) * 3600 - 6) < 0.00001)
-    print("Energy tests passed")
-    exit(0)
-}
-let app = NSApplication.shared
-let delegate = Watt()
-app.delegate = delegate
-app.run()
