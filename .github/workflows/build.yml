@@ -23,8 +23,8 @@ jobs:
           <key>CFBundleIdentifier</key><string>local.fabio.watt</string>
           <key>CFBundleName</key><string>Watt</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>1</string>
-          <key>CFBundleShortVersionString</key><string>0.1</string>
+          <key>CFBundleVersion</key><string>2</string>
+          <key>CFBundleShortVersionString</key><string>0.2</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>LSUIElement</key><true/>
           </dict></plist>
@@ -44,4 +44,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.1 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Sensori da verificare su hardware reale."
+          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.2 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Sensori da verificare su hardware reale."
