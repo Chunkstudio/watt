@@ -24,15 +24,16 @@ jobs:
           <key>CFBundleName</key><string>Watt</string>
           <key>CFBundlePackageType</key><string>APPL</string>
           <key>CFBundleIconFile</key><string>Watt.icns</string>
-          <key>CFBundleVersion</key><string>5</string>
+          <key>CFBundleVersion</key><string>6</string>
           <key>NSLocalNetworkUsageDescription</key><string>Watt rileva i dispositivi Apple associati sulla rete locale.</string>
           <key>NSBonjourServices</key><array><string>_apple-mobdev2._tcp</string></array>
-          <key>CFBundleShortVersionString</key><string>0.4.0</string>
+          <key>CFBundleShortVersionString</key><string>0.5.0</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>LSUIElement</key><true/>
           </dict></plist>
           PLIST
-          xcrun swiftc -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
+          xcrun swiftc -import-objc-header Energy.h -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
+          "$APP/Contents/MacOS/Watt" --test-energy
           mkdir -p "$APP/Contents/Resources" Watt.iconset
           sips -s format png WattIcon.webp --out /tmp/WattIcon.png
           for SIZE in 16 32 128 256 512; do
@@ -94,4 +95,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.4.0 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Sensori da verificare su hardware reale."
+          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.5.0 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Consumo CPU stimato per app. Storico locale in memoria."
