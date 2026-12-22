@@ -23,13 +23,23 @@ jobs:
           <key>CFBundleIdentifier</key><string>local.fabio.watt</string>
           <key>CFBundleName</key><string>Watt</string>
           <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>3</string>
-          <key>CFBundleShortVersionString</key><string>0.3</string>
+          <key>CFBundleIconFile</key><string>Watt.icns</string>
+          <key>CFBundleVersion</key><string>4</string>
+          <key>CFBundleShortVersionString</key><string>0.3.1</string>
           <key>LSMinimumSystemVersion</key><string>13.0</string>
           <key>LSUIElement</key><true/>
           </dict></plist>
           PLIST
           xcrun swiftc -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
+          mkdir -p "$APP/Contents/Resources" Watt.iconset
+          sips -s format png WattIcon.webp --out /tmp/WattIcon.png
+          for SIZE in 16 32 128 256 512; do
+            sips -z "$SIZE" "$SIZE" /tmp/WattIcon.png --out "Watt.iconset/icon_${SIZE}x${SIZE}.png"
+            DOUBLE=$((SIZE * 2))
+            sips -z "$DOUBLE" "$DOUBLE" /tmp/WattIcon.png --out "Watt.iconset/icon_${SIZE}x${SIZE}@2x.png"
+          done
+          iconutil -c icns Watt.iconset -o "$APP/Contents/Resources/Watt.icns"
+          test -s "$APP/Contents/Resources/Watt.icns"
           codesign --force --sign - "$APP"
           codesign --verify --strict "$APP"
           ln -s /Applications staging/Applications
@@ -44,4 +54,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.3 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Sensori da verificare su hardware reale."
+          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.3.1 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Sensori da verificare su hardware reale."
