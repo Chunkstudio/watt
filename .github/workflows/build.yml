@@ -1,0 +1,47 @@
+name: Build Watt DMG
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and package
+        run: |
+          set -euo pipefail
+          mkdir -p staging/Watt.app/Contents/MacOS
+          APP=staging/Watt.app
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>Watt</string>
+          <key>CFBundleIdentifier</key><string>local.fabio.watt</string>
+          <key>CFBundleName</key><string>Watt</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleShortVersionString</key><string>0.1</string>
+          <key>LSMinimumSystemVersion</key><string>13.0</string>
+          <key>LSUIElement</key><true/>
+          </dict></plist>
+          PLIST
+          xcrun swiftc -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
+          codesign --force --sign - "$APP"
+          codesign --verify --strict "$APP"
+          ln -s /Applications staging/Applications
+          hdiutil create -volname Watt -srcfolder staging -ov -format UDZO Watt.dmg
+          hdiutil verify Watt.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Watt-macOS-arm64
+          path: Watt.dmg
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" Watt.dmg --target "$GITHUB_SHA" --title "Watt 0.1 (build ${GITHUB_RUN_NUMBER})" --notes "Apple Silicon. Firma ad hoc; non notarizzata. Sensori da verificare su hardware reale."
