@@ -8,6 +8,8 @@ final class Watt: NSObject, NSApplicationDelegate {
     var timer: Timer?
     let popover = NSPopover()
     let model = WattModel()
+    var deviceTimer: Timer?
+    var scanning = false
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         popover.behavior = .transient
@@ -16,6 +18,8 @@ final class Watt: NSObject, NSApplicationDelegate {
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
         refresh()
+        scanDevices()
+        deviceTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.scanDevices() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(timer!, forMode: .common)
     }
@@ -68,6 +72,18 @@ final class Watt: NSObject, NSApplicationDelegate {
         model.details = details
         model.loginEnabled = SMAppService.mainApp.status == .enabled
     }
+    func scanDevices() {
+        guard !scanning else { return }
+        scanning = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let devices = DeviceScanner.scan()
+            DispatchQueue.main.async {
+                self?.model.devices = devices
+                self?.model.deviceScanDone = true
+                self?.scanning = false
+            }
+        }
+    }
     @objc func togglePopover() {
         if popover.isShown { popover.performClose(nil) }
         else if let button = item.button { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
@@ -91,6 +107,8 @@ final class WattModel: ObservableObject {
     @Published var status = ""
     @Published var details: [String] = []
     @Published var loginEnabled = false
+    @Published var devices: [RemoteBattery] = []
+    @Published var deviceScanDone = false
 }
 
 struct WattPanel: View {
@@ -138,6 +156,23 @@ struct WattPanel: View {
             }
             if let percent = model.percent { ProgressView(value: percent / 100).tint(.green) }
             Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("I tuoi dispositivi").font(.headline)
+                if model.devices.isEmpty {
+                    Text(model.deviceScanDone ? "Nessun dispositivo raggiungibile. Associa iPhone/iPad nel Finder e collega gli AirPods." : "Ricerca dispositivi…").font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(model.devices) { device in
+                    HStack {
+                        Image(systemName: device.symbol)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(device.name).font(.subheadline)
+                            Text(device.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+            Divider()
             DisclosureGroup("Dettagli batteria", isExpanded: $expanded) {
                 VStack(spacing: 7) {
                     ForEach(model.details, id: \.self) { detail in
@@ -152,6 +187,76 @@ struct WattPanel: View {
                 Button(action: quit) { Image(systemName: "power") }.buttonStyle(.borderless).help("Esci da Watt")
             }
         }.padding(18).frame(width: 350).fixedSize(horizontal: false, vertical: true)
+    }
+}
+struct RemoteBattery: Identifiable {
+    var id: String
+    var name: String
+    var symbol: String
+    var detail: String
+}
+enum DeviceScanner {
+    static func run(_ executable: String, _ args: [String]) -> Data? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 8) { if p.isRunning { p.terminate() } }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return p.terminationStatus == 0 ? data : nil
+    }
+    static func string(_ executable: String, _ args: [String]) -> String? {
+        run(executable, args).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static func scan() -> [RemoteBattery] {
+        var result: [RemoteBattery] = []
+        let dir = Bundle.main.resourceURL!.appendingPathComponent("mobile/bin").path
+        let list = dir + "/idevice_id", info = dir + "/ideviceinfo"
+        var seen = Set<String>()
+        for network in [false, true] {
+            let ids = string(list, [network ? "-n" : "-l"]) ?? ""
+            for id in ids.split(whereSeparator: { $0.isWhitespace }).map(String.init) {
+                if seen.contains(id) { continue }
+                let args = (network ? ["-n"] : []) + ["-u", id]
+                guard let raw = run(info, args + ["-q", "com.apple.mobile.battery", "-x"]),
+                      let dict = (try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil)) as? [String: Any],
+                      let level = dict["BatteryCurrentCapacity"] as? NSNumber else { continue }
+                let name = string(info, args + ["-k", "DeviceName"]) ?? "Dispositivo Apple"
+                let type = string(info, args + ["-k", "ProductType"]) ?? ""
+                let charging = (dict["BatteryIsCharging"] as? NSNumber)?.boolValue ?? false
+                seen.insert(id)
+                result.append(RemoteBattery(id: id, name: name, symbol: type.hasPrefix("iPad") ? "ipad" : "iphone", detail: "\(level.intValue)%" + (charging ? " · In ricarica" : "")))
+            }
+        }
+        if let data = run("/usr/sbin/system_profiler", ["SPBluetoothDataType", "-json"]),
+           let root = try? JSONSerialization.jsonObject(with: data) {
+            func walk(_ node: Any, _ name: String, _ connected: Bool) {
+                if let dict = node as? [String: Any] {
+                    var parts: [String] = []
+                    for (key, label) in [("device_batteryLevelLeft","S"),("device_batteryLevelRight","D"),("device_batteryLevelCase","Custodia"),("device_batteryLevelMain","")] {
+                        if let value = dict[key] {
+                            let str = String(describing: value)
+                            parts.append((label.isEmpty ? "" : label + " ") + str + (str.contains("%") ? "" : "%"))
+                        }
+                    }
+                    if connected && !parts.isEmpty && !name.isEmpty {
+                        result.append(RemoteBattery(id: "bt-" + name, name: name, symbol: name.lowercased().contains("airpods") ? "airpods" : "headphones", detail: parts.joined(separator: " · ")))
+                    }
+                    for (key, value) in dict {
+                        if value is [String: Any] || value is [Any] {
+                            walk(value, key.hasPrefix("device_") || key.hasPrefix("SP") ? name : key, key == "device_connected" ? true : key == "device_not_connected" ? false : connected)
+                        }
+                    }
+                } else if let array = node as? [Any] { for item in array { walk(item, name, connected) } }
+            }
+            walk(root, "", false)
+        }
+        var unique = Set<String>()
+        return result.filter { unique.insert($0.id).inserted }
     }
 }
 let app = NSApplication.shared
