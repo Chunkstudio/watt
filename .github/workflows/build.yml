@@ -7,10 +7,10 @@ permissions:
   contents: write
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and package
+      - name: Compile Watt for Apple Silicon
         run: |
           set -euo pipefail
           mkdir -p staging/Watt.app/Contents/MacOS
@@ -33,7 +33,12 @@ jobs:
           </dict></plist>
           PLIST
           xcrun swiftc -import-objc-header Energy.h -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
-          "$APP/Contents/MacOS/Watt" --test-energy
+      - name: Test CPU energy accounting
+        run: staging/Watt.app/Contents/MacOS/Watt --test-energy
+      - name: Package and verify DMG
+        run: |
+          set -euo pipefail
+          APP=staging/Watt.app
           mkdir -p "$APP/Contents/Resources" Watt.iconset
           sips -s format png WattIcon.webp --out /tmp/WattIcon.png
           for SIZE in 16 32 128 256 512; do
