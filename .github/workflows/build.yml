@@ -42,7 +42,11 @@ jobs:
           done
           iconutil -c icns Watt.iconset -o "$APP/Contents/Resources/Watt.icns"
           test -s "$APP/Contents/Resources/Watt.icns"
-          brew install libimobiledevice
+          for attempt in 1 2 3; do
+            if brew install libimobiledevice; then break; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
           export MOBILE="$APP/Contents/Resources/mobile"
           mkdir -p "$MOBILE/bin" "$MOBILE/lib"
           python3 - <<'PY'
