@@ -7,7 +7,8 @@ permissions:
   contents: write
 jobs:
   build:
-    runs-on: macos-26
+    # Opt into a cross-build only for a push marked [cross-arm64].
+    runs-on: ${{ startsWith(github.event.head_commit.message, '[cross-arm64]') && 'macos-15-intel' || 'macos-26' }}
     steps:
       - uses: actions/checkout@v4
       - name: Compile Watt for Apple Silicon
@@ -34,8 +35,17 @@ jobs:
           PLIST
           xcrun swiftc -import-objc-header Energy.h -target arm64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$APP/Contents/MacOS/Watt"
       - name: Test CPU energy accounting
-        run: staging/Watt.app/Contents/MacOS/Watt --test-energy
-      - name: Package and verify DMG
+        run: |
+          set -euo pipefail
+          BIN=staging/Watt.app/Contents/MacOS/Watt
+          lipo "$BIN" -verify_arch arm64
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            # Run the same deterministic tests from the same sources on the host.
+            xcrun swiftc -import-objc-header Energy.h -target x86_64-apple-macos13.0 -swift-version 5 -O -framework AppKit -framework IOKit -framework ServiceManagement Watt.swift -o "$RUNNER_TEMP/Watt-test"
+            BIN="$RUNNER_TEMP/Watt-test"
+          fi
+          "$BIN" --test-energy
+      - name: Prepare app icon
         run: |
           set -euo pipefail
           APP=staging/Watt.app
@@ -48,6 +58,11 @@ jobs:
           done
           iconutil -c icns Watt.iconset -o "$APP/Contents/Resources/Watt.icns"
           test -s "$APP/Contents/Resources/Watt.icns"
+      - name: Build mobile tools natively
+        if: runner.arch == 'ARM64'
+        run: |
+          set -euo pipefail
+          APP=staging/Watt.app
           for attempt in 1 2 3; do
             if brew install libimobiledevice; then break; fi
             if [ "$attempt" -eq 3 ]; then exit 1; fi
@@ -86,6 +101,30 @@ jobs:
               subprocess.run(["codesign", "--force", "--sign", "-", str(file)], check=True)
           PY
           "$MOBILE/bin/idevice_id" --help >/dev/null
+      - name: Restore verified Apple Silicon mobile tools for cross-build
+        if: runner.arch == 'X64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh release download build-10 -R "$GITHUB_REPOSITORY" -p Watt.dmg
+          echo "e517778660c694561d28829f85f0d9dfd5c756e0bd5fcd7954fb779b45af6224  Watt.dmg" | shasum -a 256 -c -
+          mkdir base
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/base" Watt.dmg
+          trap 'hdiutil detach "$PWD/base"' EXIT
+          MOBILE="$GITHUB_WORKSPACE/staging/Watt.app/Contents/Resources/mobile"
+          ditto base/Watt.app/Contents/Resources/mobile "$MOBILE"
+          test -x "$MOBILE/bin/idevice_id"
+          test -x "$MOBILE/bin/ideviceinfo"
+          for file in "$MOBILE"/bin/* "$MOBILE"/lib/*; do
+            lipo "$file" -verify_arch arm64
+            codesign --verify --strict "$file"
+          done
+      - name: Package and verify DMG
+        run: |
+          set -euo pipefail
+          APP=staging/Watt.app
           codesign --force --sign - "$APP"
           codesign --verify --strict "$APP"
           ln -s /Applications staging/Applications
