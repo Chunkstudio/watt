@@ -11,7 +11,7 @@ final class Watt: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         popover.behavior = .transient
-        popover.contentSize = NSSize(width: 320, height: 360)
+        popover.contentSize = NSSize(width: 320, height: 480)
         popover.contentViewController = NSHostingController(rootView: WattPanel(model: model, login: { [weak self] in self?.toggleLogin() }, quit: { [weak self] in self?.quitApp() }))
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
@@ -54,6 +54,13 @@ final class Watt: NSObject, NSApplicationDelegate {
         if let c = n("CycleCount") { line(String(format: "Cicli: %.0f", c)) }
         if let a = n("AppleRawMaxCapacity"), let b = n("DesignCapacity"), b > 0 { line(String(format: "Capacità stimata: %.0f%%", a/b*100)) }
         if plugged, let adapter = p["AdapterDetails"] as? [String: Any], let w = adapter["Watts"] as? NSNumber { line("Alimentatore nominale: \(w) W") }
+        let telemetry = p["PowerTelemetryData"] as? [String: Any] ?? [:]
+        func powerValue(_ key: String) -> Double? { (telemetry[key] as? NSNumber).map { $0.doubleValue / 1000 } }
+        model.input = plugged ? powerValue("SystemPowerIn") : nil
+        model.load = powerValue("SystemLoad")
+        model.battery = watts
+        model.nominal = plugged ? ((p["AdapterDetails"] as? [String: Any])?["Watts"] as? NSNumber)?.doubleValue : nil
+        model.plugged = plugged
         model.percent = percent
         model.power = power
         model.charging = charging
@@ -73,6 +80,11 @@ final class Watt: NSObject, NSApplicationDelegate {
     @objc func quitApp() { NSApp.terminate(nil) }
 }
 final class WattModel: ObservableObject {
+    @Published var input: Double?
+    @Published var load: Double?
+    @Published var battery: Double?
+    @Published var nominal: Double?
+    @Published var plugged = false
     @Published var percent: Double?
     @Published var power = "— W"
     @Published var charging = false
@@ -85,54 +97,61 @@ struct WattPanel: View {
     @ObservedObject var model: WattModel
     let login: () -> Void
     let quit: () -> Void
+    @State private var expanded = false
+    func watts(_ value: Double?) -> String {
+        value.map { String(format: "%.1f W", $0) } ?? "— W"
+    }
+    func tile(_ title: String, _ symbol: String, _ value: Double?, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(title, systemImage: symbol).font(.caption)
+            Text(watts(value)).font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
+        }.foregroundStyle(color).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12).background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            HStack { Text("Watt").font(.headline); Spacer(); Text(model.status).font(.caption).foregroundStyle(.secondary) }
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Potenza in ingresso", systemImage: "bolt.fill").font(.caption).foregroundStyle(.secondary)
+                Text(model.plugged ? watts(model.input) : "A batteria").font(.system(size: 43, weight: .semibold, design: .rounded)).monospacedDigit()
+                if let nominal = model.nominal, nominal > 0 {
+                    HStack { Text("Alimentatore"); Spacer(); Text(watts(nominal)) }.font(.caption)
+                    if let input = model.input {
+                        ProgressView(value: min(1, max(0, input / nominal))).tint(.blue)
+                        Text(String(format: "%.0f%% della potenza nominale", input / nominal * 100)).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 15))
+            HStack(spacing: 10) {
+                tile("Consumo Mac", "laptopcomputer", model.load, .blue)
+                tile((model.battery ?? 0) < -0.5 ? "Scarica batteria" : "Ricarica batteria", "battery.100", model.battery, (model.battery ?? 0) < -0.5 ? .orange : .green)
+            }
+            if model.plugged, let battery = model.battery, battery < -1 {
+                Label("La batteria si scarica anche con alimentatore collegato.", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+            }
             HStack {
-                Text("Batteria").font(.headline)
+                Image(systemName: model.charging ? "battery.100.bolt" : "battery.100").foregroundStyle(.green)
+                Text("MacBook").font(.subheadline)
                 Spacer()
-                Text("Watt").font(.caption).foregroundStyle(.secondary)
+                Text(model.percent.map { String(format: "%.0f%%", $0) } ?? "—%").font(.headline).monospacedDigit()
             }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(model.percent.map { String(format: "%.0f%%", $0) } ?? "—%")
-                        .font(.system(size: 32, weight: .semibold, design: .rounded)).monospacedDigit()
-                    Spacer()
-                    Image(systemName: model.charging ? "battery.100.bolt" : "battery.100")
-                        .font(.system(size: 28)).foregroundStyle(model.charging ? Color.green : Color.secondary)
-                }
-                ProgressView(value: (model.percent ?? 0) / 100).tint(model.charging ? .green : .accentColor)
-                Text(model.status).font(.caption).foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                Label("Potenza netta batteria", systemImage: "bolt.fill").font(.caption).foregroundStyle(.secondary)
-                Text(model.power).font(.system(size: 36, weight: .medium, design: .rounded)).monospacedDigit()
-                    .foregroundStyle(model.charging ? Color.green : Color.primary)
-                Text("+ ricarica  /  − scarica").font(.caption2).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 14))
-            VStack(spacing: 7) {
-                ForEach(model.details, id: \.self) { detail in
-                    let parts = detail.components(separatedBy: ": ")
-                    HStack {
-                        Text(parts.first ?? detail).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(parts.dropFirst().joined(separator: ": ")).monospacedDigit()
-                    }.font(.system(size: 12))
-                }
-            }
+            if let percent = model.percent { ProgressView(value: percent / 100).tint(.green) }
+            Divider()
+            DisclosureGroup("Dettagli batteria", isExpanded: $expanded) {
+                VStack(spacing: 7) {
+                    ForEach(model.details, id: \.self) { detail in
+                        Text(detail).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }.padding(.top, 8)
+            }.font(.subheadline)
             Divider()
             HStack {
-                Toggle("Avvia al login", isOn: Binding(get: { model.loginEnabled }, set: { _ in login() }))
-                    .toggleStyle(.switch).controlSize(.small).font(.caption)
+                Toggle("Avvia al login", isOn: Binding(get: { model.loginEnabled }, set: { _ in login() })).toggleStyle(.switch).controlSize(.small).font(.caption)
                 Spacer()
                 Button(action: quit) { Image(systemName: "power") }.buttonStyle(.borderless).help("Esci da Watt")
             }
-        }
-        .padding(18)
-        .frame(width: 320)
-        .fixedSize(horizontal: false, vertical: true)
+        }.padding(18).frame(width: 350).fixedSize(horizontal: false, vertical: true)
     }
 }
 let app = NSApplication.shared
